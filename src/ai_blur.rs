@@ -2,7 +2,7 @@
 //! with Apple CoreML (NPU/GPU), NVIDIA CUDA, or CPU fallback, plus a fast
 //! denoised-Tenengrad flatness gate to reject featureless sky/wall frames.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
@@ -98,10 +98,11 @@ pub fn find_arniqa_model() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[cfg(target_os = "macos")]
 fn coreml_cache_dir() -> PathBuf {
     default_arniqa_model_path()
         .parent()
-        .unwrap_or_else(|| Path::new("."))
+        .unwrap_or_else(|| std::path::Path::new("."))
         .join("coreml_cache")
 }
 
