@@ -1,3 +1,4 @@
+pub mod ai_blur;
 pub mod animal;
 pub mod app;
 pub mod classify;
@@ -7,3 +8,4 @@ pub mod photo;
 pub mod raw;
 pub mod scan;
 pub mod sharpness;
+pub mod vlm;

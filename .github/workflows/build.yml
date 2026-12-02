@@ -67,6 +67,11 @@ jobs:
           mkdir -p "$APP/Contents/MacOS"
           cp "$BIN" "$APP/Contents/MacOS/photo2cull"
           chmod +x "$APP/Contents/MacOS/photo2cull"
+          for dylib in target/${{ matrix.target }}/release/libonnxruntime*.dylib target/${{ matrix.target }}/release/deps/libonnxruntime*.dylib; do
+            if [ -f "$dylib" ]; then
+              cp "$dylib" "$APP/Contents/MacOS/"
+            fi
+          done
           sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 
           # Ad-hoc sign (no Apple Developer account/certificate needed).
@@ -92,5 +97,7 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/photo2cull
             target/${{ matrix.target }}/release/photo2cull.exe
+            target/${{ matrix.target }}/release/*onnxruntime*
+            scripts/*.py
             Photo2Cull.dmg
           if-no-files-found: ignore

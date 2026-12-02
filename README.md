@@ -8,7 +8,10 @@ A desktop app for quickly culling a folder of photos down to your keepers -- poi
 
 - **Scans one or more folders** (subfolders included) of RAW (via `rawler`) or standard photos (PNG, JPG, TIFF, BMP, WebP) and scores each one for focus sharpness (variance-of-Laplacian).
 - **Classifies each photo** as Landscape, Portrait, Animal, or Object, either automatically (ML face detection decides Portrait, ML animal detection -- birds, cats, dogs, horses, cows and similar COCO animals -- decides Animal, and a heuristic handles the rest) or manually per photo, and rescoring adapts to the region that matters for that mode (e.g. the detected face or animal).
-- **Offers two ways to measure sharpness** when no face/animal is found: a fixed crop per photo type, or the sharpest tiles anywhere in the frame (better for macro and off-centre subjects).
+- **Offers four ways to measure sharpness**:
+  - **Fixed region** / **Sharpest region**: fast CPU variance-of-Laplacian (fixed crop per photo type, or sharpest tiles anywhere in frame).
+  - **AI Perceptual (ARNIQA 1:1)**: native 1:1 subject/focus-crop perceptual quality via ONNX Runtime (`CoreML` Apple NPU/GPU on macOS, `CUDA` on NVIDIA, CPU fallback) + empty-sky flatness gate. Export the ONNX weights once with `python3 scripts/export_arniqa_onnx.py` (writes `~/.cache/photo2cull/models/arniqa.onnx`).
+  - **AI + 7B VLM (CUDA)**: available automatically on NVIDIA CUDA GPUs; runs ARNIQA 1:1 across the folder, then referees borderline photos with a 7B VLM (`scripts/vlm_worker.py` running `zhiyuanyou/DeQA-Score-Mix3` by default, or any OpenAI-compatible vision endpoint).
 - **Zooms on hover**: rest the pointer on a thumbnail and a circular magnifier lens follows it, showing that part of the photo at a set zoom (Hover zoom pane: zoom percent, delay in seconds, and lens size). Double-click still opens the full-size viewer.
 - **Ranks photos with an Overall score** blending six factors -- sharpness, exposure, contrast, color, composition (rule-of-thirds), and subject prominence (for portraits and animals) -- with adjustable weights that re-rank instantly.
 - **Groups duplicates and bursts** using perceptual hashing, and flags the best-of-group pick by Overall score.

@@ -102,6 +102,26 @@ pub fn overall_score(m: &Metrics, w: &Weights) -> f64 {
     }
 }
 
+/// Compute every factor from an already-decoded photo using a caller-supplied
+/// already-normalized `0..=100` sharpness value (e.g. from AI perceptual scoring).
+pub(crate) fn compute_with_gray_normalized(
+    rgb: &RgbImage,
+    gray: &GrayImage,
+    full_lap: &image::ImageBuffer<Luma<i16>, Vec<i16>>,
+    normalized_sharpness: f64,
+    subject: Option<&FaceBox>,
+) -> Metrics {
+    let (exposure, contrast) = exposure_and_contrast_score(gray);
+    Metrics {
+        sharpness: normalized_sharpness.clamp(0.0, 100.0),
+        exposure,
+        contrast,
+        color: color_score(rgb),
+        composition: Some(composition_score_from_lap(full_lap)),
+        subject: subject.map(|b| subject_quality_score(b, rgb.width(), rgb.height())),
+    }
+}
+
 /// Compute every factor from an already-decoded photo, given its precomputed
 /// grayscale image, full-frame Laplacian buffer, raw (absolute) sharpness
 /// score, and, for Portraits/Animals, the detected main subject box.
@@ -112,15 +132,13 @@ pub(crate) fn compute_with_gray(
     raw_sharpness: f64,
     subject: Option<&FaceBox>,
 ) -> Metrics {
-    let (exposure, contrast) = exposure_and_contrast_score(gray);
-    Metrics {
-        sharpness: normalize_sharpness(raw_sharpness),
-        exposure,
-        contrast,
-        color: color_score(rgb),
-        composition: Some(composition_score_from_lap(full_lap)),
-        subject: subject.map(|b| subject_quality_score(b, rgb.width(), rgb.height())),
-    }
+    compute_with_gray_normalized(
+        rgb,
+        gray,
+        full_lap,
+        normalize_sharpness(raw_sharpness),
+        subject,
+    )
 }
 
 /// Compute every factor from an already-decoded photo, given its raw
@@ -130,6 +148,18 @@ pub fn compute(rgb: &RgbImage, raw_sharpness: f64, subject: Option<&FaceBox>) ->
     let gray = image::imageops::grayscale(rgb);
     let full_lap = imageproc::filter::laplacian_filter(&gray);
     compute_with_gray(rgb, &gray, &full_lap, raw_sharpness, subject)
+}
+
+/// Compute every factor using an already-normalized `0..=100` sharpness score
+/// (such as AI perceptual sharpness).
+pub fn compute_normalized(
+    rgb: &RgbImage,
+    normalized_sharpness: f64,
+    subject: Option<&FaceBox>,
+) -> Metrics {
+    let gray = image::imageops::grayscale(rgb);
+    let full_lap = imageproc::filter::laplacian_filter(&gray);
+    compute_with_gray_normalized(rgb, &gray, &full_lap, normalized_sharpness, subject)
 }
 
 /// Maps the unbounded raw variance-of-Laplacian score to 0-100 with a

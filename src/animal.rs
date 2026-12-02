@@ -25,6 +25,9 @@ const NUM_CLASSES: usize = 80;
 const ROW_LEN: usize = 5 + NUM_CLASSES;
 /// COCO class indices for bird..giraffe.
 const ANIMAL_CLASSES: std::ops::RangeInclusive<usize> = 14..=23;
+/// Salient foreground COCO classes used to guide 1:1 focus cropping
+/// (person, bicycle..boat including airplane=4, and bird..giraffe).
+const FOREGROUND_CLASSES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
 /// Minimum objectness * class score to count as a detection.
 const CONF_THRESHOLD: f32 = 0.35;
 /// Ignore detections smaller than this fraction of the frame area. Lower
@@ -61,10 +64,7 @@ fn grid() -> &'static [(f32, f32, f32)] {
     })
 }
 
-/// Detect animals in `rgb`, in `rgb`'s own pixel coordinates, most
-/// confident first. `FaceBox` doubles as the generic subject box here.
-/// Returns an empty vec on any inference failure, same as face detection.
-pub fn detect_animals(rgb: &RgbImage) -> Vec<FaceBox> {
+fn detect_classes(rgb: &RgbImage, allowed_classes: impl Fn(usize) -> bool) -> Vec<FaceBox> {
     let (img_w, img_h) = rgb.dimensions();
     if img_w == 0 || img_h == 0 {
         return Vec::new();
@@ -105,7 +105,8 @@ pub fn detect_animals(rgb: &RgbImage) -> Vec<FaceBox> {
     for (i, &(gx, gy, stride)) in grid.iter().enumerate().take(n) {
         let row = &out[i * ROW_LEN..(i + 1) * ROW_LEN];
         let objectness = row[4];
-        let best_class = ANIMAL_CLASSES
+        let best_class = (0..NUM_CLASSES)
+            .filter(|&c| allowed_classes(c))
             .map(|c| row[5 + c])
             .fold(0.0_f32, f32::max);
         let score = objectness * best_class;
@@ -139,13 +140,30 @@ pub fn detect_animals(rgb: &RgbImage) -> Vec<FaceBox> {
         .collect()
 }
 
-/// The largest detected animal, on the assumption that it's the subject.
-pub fn detect_main_animal(rgb: &RgbImage) -> Option<FaceBox> {
-    detect_animals(rgb).into_iter().max_by(|a, b| {
+/// Detect animals in `rgb`, in `rgb`'s own pixel coordinates, most
+/// confident first. `FaceBox` doubles as the generic subject box here.
+/// Returns an empty vec on any inference failure, same as face detection.
+pub fn detect_animals(rgb: &RgbImage) -> Vec<FaceBox> {
+    detect_classes(rgb, |c| ANIMAL_CLASSES.contains(&c))
+}
+
+fn largest_box(boxes: Vec<FaceBox>) -> Option<FaceBox> {
+    boxes.into_iter().max_by(|a, b| {
         let area_a = (a.x2 - a.x1) * (a.y2 - a.y1);
         let area_b = (b.x2 - b.x1) * (b.y2 - b.y1);
         area_a.total_cmp(&area_b)
     })
+}
+
+/// The largest detected animal, on the assumption that it's the subject.
+pub fn detect_main_animal(rgb: &RgbImage) -> Option<FaceBox> {
+    largest_box(detect_animals(rgb))
+}
+
+/// The largest detected foreground subject (person, vehicle/aircraft, or animal)
+/// used to guide native 1:1 sharpness cropping without altering `PhotoMode` classification.
+pub fn detect_main_foreground_subject(rgb: &RgbImage) -> Option<FaceBox> {
+    largest_box(detect_classes(rgb, |c| FOREGROUND_CLASSES.contains(&c)))
 }
 
 #[cfg(test)]

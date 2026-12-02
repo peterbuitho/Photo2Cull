@@ -44,27 +44,80 @@ impl PhotoMode {
     }
 }
 
-/// How sharpness is measured when there's no detected face/animal box to
-/// score instead.
+/// How sharpness is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharpnessMethod {
     /// A fixed crop per photo type (whole frame for Landscape, the centre
-    /// for Object/Animal/Portrait).
+    /// for Object/Animal/Portrait) when no face/animal is found.
     FixedRegion,
     /// The sharpest tiles anywhere in the frame, regardless of type. Suits
     /// shallow depth of field (macro) and off-centre subjects, where the
     /// in-focus part is small and not necessarily in the middle.
     SharpestRegion,
+    /// Native 1:1 subject/focus-crop perceptual quality via ARNIQA ONNX
+    /// (CoreML Apple NPU/GPU on macOS, CUDA on NVIDIA, CPU fallback) +
+    /// empty-sky flatness gate. Scores on a calibrated 0..100 scale.
+    AiPerceptual,
+    /// Two-stage CUDA pipeline: ARNIQA 1:1 on all photos + 7B VLM
+    /// (DeQA-Score-Mix3 or OpenAI URL) referee on borderline/selected shots.
+    /// Only available when running on a host with an NVIDIA CUDA GPU.
+    AiPerceptualVlm,
 }
 
 impl SharpnessMethod {
-    pub const ALL: [SharpnessMethod; 2] =
-        [SharpnessMethod::FixedRegion, SharpnessMethod::SharpestRegion];
+    pub const ALL: [SharpnessMethod; 4] = [
+        SharpnessMethod::FixedRegion,
+        SharpnessMethod::SharpestRegion,
+        SharpnessMethod::AiPerceptual,
+        SharpnessMethod::AiPerceptualVlm,
+    ];
+
+    /// Methods available on the current machine (`AiPerceptualVlm` is only
+    /// exposed when an NVIDIA CUDA GPU is detected).
+    pub fn available() -> Vec<SharpnessMethod> {
+        let mut list = vec![
+            SharpnessMethod::FixedRegion,
+            SharpnessMethod::SharpestRegion,
+            SharpnessMethod::AiPerceptual,
+        ];
+        if crate::vlm::cuda_gpu_info().is_some() {
+            list.push(SharpnessMethod::AiPerceptualVlm);
+        }
+        list
+    }
+
+    pub fn is_ai(&self) -> bool {
+        matches!(
+            self,
+            SharpnessMethod::AiPerceptual | SharpnessMethod::AiPerceptualVlm
+        )
+    }
+
+    pub fn uses_vlm(&self) -> bool {
+        matches!(self, SharpnessMethod::AiPerceptualVlm)
+    }
+
+    pub fn default_cull_threshold(&self) -> f64 {
+        if self.is_ai() { 38.0 } else { 32.0 }
+    }
+
+    /// Maps this method's raw score into the 0..=100 space used by Overall.
+    pub fn normalize_for_overall(&self, raw: f64) -> f64 {
+        if self.is_ai() {
+            raw.clamp(0.0, 100.0)
+        } else if raw <= 0.0 {
+            0.0
+        } else {
+            100.0 * raw / (raw + 100.0)
+        }
+    }
 
     pub fn label(&self) -> &'static str {
         match self {
             SharpnessMethod::FixedRegion => "Fixed region",
             SharpnessMethod::SharpestRegion => "Sharpest region",
+            SharpnessMethod::AiPerceptual => "AI Perceptual (ARNIQA 1:1)",
+            SharpnessMethod::AiPerceptualVlm => "AI + 7B VLM (CUDA)",
         }
     }
 
@@ -75,6 +128,12 @@ impl SharpnessMethod {
             }
             SharpnessMethod::SharpestRegion => {
                 "When no face or animal is found, scores the sharpest tiles anywhere in the frame. Better for macro and off-centre subjects; scores run higher than Fixed region."
+            }
+            SharpnessMethod::AiPerceptual => {
+                "Native 1:1 subject-crop perceptual blur scoring via ARNIQA ONNX (Apple CoreML NPU/GPU, NVIDIA CUDA, or CPU) with an empty-sky flatness gate. Scores 0-100."
+            }
+            SharpnessMethod::AiPerceptualVlm => {
+                "CUDA-only two-stage pipeline: ARNIQA 1:1 scores all photos fast, then a 7B VLM (DeQA-Score-Mix3 or OpenAI endpoint) referees borderline shots."
             }
         }
     }
@@ -213,7 +272,9 @@ pub(crate) fn score_gray(
             }
             _ => variance_of_laplacian(&center_crop(gray, mode.region_fraction())),
         },
-        SharpnessMethod::SharpestRegion => match full_lap {
+        SharpnessMethod::SharpestRegion
+        | SharpnessMethod::AiPerceptual
+        | SharpnessMethod::AiPerceptualVlm => match full_lap {
             Some(lap) => sharpest_region_score_from_lap(lap),
             None => sharpest_region_score(gray),
         },

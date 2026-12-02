@@ -23,6 +23,11 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/photo2cull"
 chmod +x "$APP/Contents/MacOS/photo2cull"
+for dylib in target/release/libonnxruntime*.dylib target/release/deps/libonnxruntime*.dylib; do
+  if [ -f "$dylib" ]; then
+    cp "$dylib" "$APP/Contents/MacOS/"
+  fi
+done
 sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist >"$APP/Contents/Info.plist"
 
 # On a filesystem without native xattr support (e.g. an exFAT/NTFS external

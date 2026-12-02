@@ -19,17 +19,7 @@ pub fn is_raw_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Decode a RAW file to RGB8, downsized so neither edge exceeds `max_dim`.
-///
-/// Rather than demosaicing the sensor's CFA data ourselves, this extracts
-/// the camera's embedded preview JPEG (every RAW file carries at least one,
-/// for the camera's own rear-LCD display and for fast previews in other
-/// tools). That sidesteps needing per-camera demosaic/calibration support
-/// for sharpness scoring, which matters because that database lags real
-/// camera releases by years (e.g. it lacked the Fujifilm X-T3 entirely) --
-/// embedded-preview extraction only needs to recognize the container
-/// format, not calibrate the sensor.
-pub fn decode_raw(path: &Path, max_dim: usize) -> anyhow::Result<RgbImage> {
+fn decode_raw_upright(path: &Path) -> anyhow::Result<DynamicImage> {
     let source =
         RawSource::new(path).with_context(|| format!("failed to open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)
@@ -53,14 +43,45 @@ pub fn decode_raw(path: &Path, max_dim: usize) -> anyhow::Result<RgbImage> {
         .raw_metadata(&source, &params)
         .ok()
         .and_then(|m| m.exif.orientation);
-    let dynamic = apply_exif_orientation(dynamic, orientation);
+    Ok(apply_exif_orientation(dynamic, orientation))
+}
 
+/// Decode a RAW file to RGB8, downsized so neither edge exceeds `max_dim`.
+///
+/// Rather than demosaicing the sensor's CFA data ourselves, this extracts
+/// the camera's embedded preview JPEG (every RAW file carries at least one,
+/// for the camera's own rear-LCD display and for fast previews in other
+/// tools). That sidesteps needing per-camera demosaic/calibration support
+/// for sharpness scoring, which matters because that database lags real
+/// camera releases by years (e.g. it lacked the Fujifilm X-T3 entirely) --
+/// embedded-preview extraction only needs to recognize the container
+/// format, not calibrate the sensor.
+pub fn decode_raw(path: &Path, max_dim: usize) -> anyhow::Result<RgbImage> {
+    let dynamic = decode_raw_upright(path)?;
     let resized = dynamic.resize(
         max_dim as u32,
         max_dim as u32,
         image::imageops::FilterType::Triangle,
     );
     Ok(resized.to_rgb8())
+}
+
+/// Decode a RAW file into `(full_rgb, proxy_rgb)` from a single pass,
+/// where `proxy_rgb` has neither edge exceeding `proxy_max_dim`.
+pub fn decode_raw_with_full(
+    path: &Path,
+    proxy_max_dim: usize,
+) -> anyhow::Result<(RgbImage, RgbImage)> {
+    let dynamic = decode_raw_upright(path)?;
+    let proxy = dynamic
+        .resize(
+            proxy_max_dim as u32,
+            proxy_max_dim as u32,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgb8();
+    let full = dynamic.into_rgb8();
+    Ok((full, proxy))
 }
 
 /// Rotate/flip `img` per the EXIF Orientation tag (values 1-8) so it comes

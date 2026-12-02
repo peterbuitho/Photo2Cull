@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
+use crate::ai_blur;
 use crate::dedupe::group_duplicates;
 use crate::metrics::{Metrics, Weights, overall_score};
 use crate::scan::{
@@ -15,6 +16,7 @@ use crate::scan::{
     run_recompute, run_scan,
 };
 use crate::sharpness::{PhotoMode, SharpnessMethod};
+use crate::vlm::{self, VlmBackendKind, VlmConfig, VlmScope};
 
 /// Fixed square thumbnail slot on the left of each photo card. Fixed rather
 /// than sized to the image's own aspect ratio so the info column to its
@@ -35,18 +37,27 @@ const INFO_WIDTH: f32 = 130.0;
 /// spacing + `INFO_WIDTH`, which this tracks.
 const CARD_WIDTH: f32 = THUMB_BOX + INFO_WIDTH;
 
-/// Raw (absolute, unbounded) sharpness-score boundaries for the
+/// Raw (absolute, unbounded) Laplacian sharpness-score boundaries for the
 /// blurry/soft/sharp badge on each photo card.
 const SHARPNESS_BLURRY_MAX: f64 = 40.0;
 const SHARPNESS_SOFT_MAX: f64 = 100.0;
 
-/// Background fill + readable text color for a raw sharpness score's
+/// Calibrated 0-100 AI perceptual sharpness boundaries for the card badge.
+const AI_SHARPNESS_BLURRY_MAX: f64 = 36.0;
+const AI_SHARPNESS_SOFT_MAX: f64 = 52.0;
+
+/// Background fill + readable text color for a sharpness score's
 /// blurry/soft/sharp bucket, for the score badge on each photo card.
-fn sharpness_bucket_colors(raw: f64) -> (egui::Color32, egui::Color32) {
-    if raw <= SHARPNESS_BLURRY_MAX {
+fn sharpness_bucket_colors(raw: f64, is_ai: bool) -> (egui::Color32, egui::Color32) {
+    let (blurry_max, soft_max) = if is_ai {
+        (AI_SHARPNESS_BLURRY_MAX, AI_SHARPNESS_SOFT_MAX)
+    } else {
+        (SHARPNESS_BLURRY_MAX, SHARPNESS_SOFT_MAX)
+    };
+    if raw <= blurry_max {
         // Blurry: red background, white text.
         (egui::Color32::from_rgb(200, 60, 60), egui::Color32::WHITE)
-    } else if raw <= SHARPNESS_SOFT_MAX {
+    } else if raw <= soft_max {
         // Soft: yellow background, black text.
         (egui::Color32::from_rgb(230, 200, 60), egui::Color32::BLACK)
     } else {
@@ -186,6 +197,9 @@ pub struct Photo2CullApp {
     /// Method the current results were scored with; recalculation reuses it
     /// so type overrides stay comparable with the rest of the scan.
     scanned_method: SharpnessMethod,
+    vlm_config: VlmConfig,
+    vlm_progress: Option<(usize, usize)>,
+    scan_warnings: Vec<String>,
     entries: Vec<PhotoEntry>,
     errors: Vec<(PathBuf, String)>,
     total_found: usize,
@@ -262,6 +276,9 @@ impl Photo2CullApp {
             scan_mode: ScanMode::Auto,
             sharpness_method: SharpnessMethod::FixedRegion,
             scanned_method: SharpnessMethod::FixedRegion,
+            vlm_config: VlmConfig::default(),
+            vlm_progress: None,
+            scan_warnings: Vec::new(),
             entries: Vec::new(),
             errors: Vec::new(),
             total_found: 0,
@@ -577,12 +594,14 @@ impl Photo2CullApp {
         self.flat_order_dirty = true;
         self.entries.clear();
         self.errors.clear();
+        self.scan_warnings.clear();
         self.move_errors.clear();
         self.move_status = None;
         self.total_found = 0;
         self.processed = 0;
         self.scanned_ok = 0;
         self.scanning = true;
+        self.vlm_progress = None;
         self.groups.clear();
         self.pipeline_result = None;
         self.view_mode = ViewMode::Flat;
@@ -593,8 +612,12 @@ impl Photo2CullApp {
         self.rx = Some(rx);
         let scan_mode = self.scan_mode;
         let method = self.sharpness_method;
+        if method.is_ai() != self.scanned_method.is_ai() {
+            self.cull_threshold = method.default_cull_threshold();
+        }
         self.scanned_method = method;
-        thread::spawn(move || run_scan(roots, scan_mode, method, cancel, tx));
+        let vlm_config = self.vlm_config.clone();
+        thread::spawn(move || run_scan(roots, scan_mode, method, vlm_config, cancel, tx));
     }
 
     /// Re-score every entry whose type was manually changed since its last
@@ -616,7 +639,8 @@ impl Photo2CullApp {
         let (tx, rx) = channel();
         self.recompute_rx = Some(rx);
         let method = self.scanned_method;
-        thread::spawn(move || run_recompute(items, method, tx));
+        let vlm_config = self.vlm_config.clone();
+        thread::spawn(move || run_recompute(items, method, vlm_config, tx));
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -649,6 +673,25 @@ impl Photo2CullApp {
                             texture,
                         });
                     }
+                    ScanEvent::VlmProgress { done, total } => {
+                        self.vlm_progress = Some((done, total));
+                    }
+                    ScanEvent::ScoreUpdated {
+                        path,
+                        score,
+                        metrics,
+                    } => {
+                        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == path) {
+                            entry.score = score;
+                            entry.metrics = metrics;
+                            self.flat_order_dirty = true;
+                        }
+                    }
+                    ScanEvent::Warning(msg) => {
+                        if !self.scan_warnings.contains(&msg) {
+                            self.scan_warnings.push(msg);
+                        }
+                    }
                     ScanEvent::Failed(path, err) => {
                         self.processed += 1;
                         self.errors.push((path, err));
@@ -658,6 +701,7 @@ impl Photo2CullApp {
             }
             if done {
                 self.scanning = false;
+                self.vlm_progress = None;
                 self.rx = None;
             }
         }
@@ -814,7 +858,7 @@ impl Photo2CullApp {
 
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
-            egui::Id::new("hover-lens"),
+            egui::Id::unique("hover-lens"),
         ));
         painter.circle_filled(pointer, radius + 2.0, egui::Color32::BLACK);
         painter.add(egui::Shape::mesh(mesh));
@@ -858,7 +902,7 @@ impl Photo2CullApp {
                 match &viewer.texture {
                     Some(tex) => {
                         let avail = ctx.content_rect().size() * 0.85;
-                        let size = tex.size_vec2();
+                        let size = tex.resolution_vec2();
                         if avail.x <= 0.0 || avail.y <= 0.0 || size.x <= 0.0 || size.y <= 0.0 {
                             return;
                         }
@@ -1009,7 +1053,7 @@ impl Photo2CullApp {
         let card = ui.group(|ui| {
             ui.horizontal_top(|ui| {
                 let entry = &self.entries[idx];
-                let size = entry.texture.size_vec2();
+                let size = entry.texture.resolution_vec2();
                 let scale = (THUMB_BOX / size.x.max(size.y)).min(1.0);
                 let img_size = size * scale;
                 let (slot_rect, _) =
@@ -1098,7 +1142,8 @@ impl Photo2CullApp {
                     if entry.dirty {
                         ui.colored_label(egui::Color32::from_rgb(200, 150, 60), "score: pending…");
                     } else {
-                        let (bg, fg) = sharpness_bucket_colors(entry.score);
+                        let (bg, fg) =
+                            sharpness_bucket_colors(entry.score, self.scanned_method.is_ai());
                         ui.label(
                             egui::RichText::new(format!("score: {:.0}", entry.score))
                                 .color(fg)
@@ -1336,16 +1381,20 @@ impl eframe::App for Photo2CullApp {
                     });
 
                 ui.label("Sharpness");
+                let prev_method = self.sharpness_method;
                 egui::ComboBox::from_id_salt("sharpness-method")
                     .selected_text(self.sharpness_method.label())
                     .show_ui(ui, |ui| {
-                        for m in SharpnessMethod::ALL {
+                        for m in SharpnessMethod::available() {
                             ui.selectable_value(&mut self.sharpness_method, m, m.label())
                                 .on_hover_text(m.description());
                         }
                     })
                     .response
                     .on_hover_text(self.sharpness_method.description());
+                if self.sharpness_method != prev_method && self.entries.is_empty() {
+                    self.cull_threshold = self.sharpness_method.default_cull_threshold();
+                }
                 if self.sharpness_method != self.scanned_method && !self.entries.is_empty() {
                     ui.small("(applies on next Scan)");
                 }
@@ -1374,7 +1423,11 @@ impl eframe::App for Photo2CullApp {
 
                 if self.scanning {
                     ui.spinner();
-                    ui.label(format!("{} / {}", self.processed, self.total_found));
+                    if let Some((done, total)) = self.vlm_progress {
+                        ui.label(format!("{} / {} (7B VLM {done}/{total})", self.processed, self.total_found));
+                    } else {
+                        ui.label(format!("{} / {}", self.processed, self.total_found));
+                    }
                     if ui.button("Cancel").clicked() {
                         self.scan_cancel.store(true, Ordering::Relaxed);
                     }
@@ -1411,6 +1464,69 @@ impl eframe::App for Photo2CullApp {
                     ));
                 }
             });
+
+            if self.sharpness_method.is_ai() {
+                ui.horizontal_wrapped(|ui| {
+                    match ai_blur::arniqa_status() {
+                        Ok(backend) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(90, 180, 110),
+                                format!("AI Engine: {backend}"),
+                            );
+                        }
+                        Err(err) => {
+                            ui.colored_label(egui::Color32::from_rgb(220, 150, 60), err);
+                        }
+                    }
+
+                    if self.sharpness_method.uses_vlm()
+                        && let Some(gpu) = vlm::cuda_gpu_info()
+                    {
+                        ui.separator();
+                        ui.label(format!("CUDA: {gpu}"));
+                        egui::ComboBox::from_id_salt("vlm-backend")
+                            .selected_text(self.vlm_config.backend.label())
+                            .show_ui(ui, |ui| {
+                                for b in VlmBackendKind::ALL {
+                                    ui.selectable_value(&mut self.vlm_config.backend, b, b.label());
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("vlm-scope")
+                            .selected_text(self.vlm_config.scope.label())
+                            .show_ui(ui, |ui| {
+                                for s in VlmScope::ALL {
+                                    ui.selectable_value(&mut self.vlm_config.scope, s, s.label());
+                                }
+                            });
+                        if self.vlm_config.backend == VlmBackendKind::OpenAiCompatible {
+                            ui.label("URL");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vlm_config.openai_url)
+                                    .desired_width(210.0),
+                            );
+                            ui.label("Model");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vlm_config.openai_model)
+                                    .desired_width(110.0),
+                            );
+                        } else {
+                            ui.label("Python");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vlm_config.python_bin)
+                                    .desired_width(80.0),
+                            );
+                        }
+                    }
+                });
+            }
+
+            if !self.scan_warnings.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for w in &self.scan_warnings {
+                        ui.colored_label(egui::Color32::from_rgb(220, 160, 60), format!("Warning: {w}"));
+                    }
+                });
+            }
 
             if !self.roots.is_empty() {
                 let mut remove = None;

@@ -1,17 +1,27 @@
 [package]
 name = "photo2cull"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-eframe = "0.36.2"
-egui = "0.36.2"
+base64 = "0.23"
+eframe = "0.38.0"
+egui = "0.38.0"
 image = { version = "0.25.10", features = ["rayon"] }
 imageproc = "0.27.0"
 ndarray = "0.17.2"
 rawler = "0.8.0"
 rayon = "1.12.0"
 rfd = "0.17.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tract = { version = "0.23.7", default-features = false }
+ureq = "3"
 walkdir = "2.5.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native", "copy-dylibs", "api-31", "coreml"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native", "copy-dylibs", "api-31", "cuda"] }

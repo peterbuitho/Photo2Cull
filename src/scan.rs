@@ -1,21 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
+use image::imageops::FilterType;
 use image::RgbImage;
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
-use crate::animal::detect_main_animal;
+use crate::ai_blur;
+use crate::animal::{detect_main_animal, detect_main_foreground_subject};
 use crate::classify::detect_main_face;
 use crate::dedupe::dhash;
 use crate::metrics::{self, Metrics};
-use crate::photo::{decode_photo, is_supported_photo};
+use crate::photo::{decode_photo, decode_photo_with_full, is_supported_photo};
 use crate::sharpness::{
     PhotoMode, SharpnessMethod, guess_landscape_or_object_gray, score_gray,
 };
+use crate::vlm::{self, VlmConfig, VlmSession};
 
 /// Resolution cap for decoding: enough detail for a meaningful sharpness
 /// score without paying to decode full sensor resolution.
@@ -193,38 +196,107 @@ pub enum ScanMode {
     Fixed(PhotoMode),
 }
 
-/// Classify (if `Auto`) and score a single already-decoded photo: the
-/// existing absolute sharpness score plus the full set of Overall-score
-/// factors (see `metrics::compute`).
+struct ScoredPhoto {
+    mode: PhotoMode,
+    score: f64,
+    metrics: Metrics,
+    best_crop: Option<RgbImage>,
+    is_flat: bool,
+}
+
 fn classify_and_score(
-    img: &RgbImage,
+    proxy: &RgbImage,
+    full: Option<&RgbImage>,
     scan_mode: ScanMode,
     method: SharpnessMethod,
-) -> (PhotoMode, f64, Metrics) {
-    let gray = image::imageops::grayscale(img);
+    keep_best_crop: bool,
+) -> anyhow::Result<ScoredPhoto> {
+    let gray = image::imageops::grayscale(proxy);
     let full_lap = imageproc::filter::laplacian_filter(&gray);
-    let (mode, subject) = match scan_mode {
+    let want_fg = method.is_ai();
+
+    let (mode, metrics_subject, face_box, fg_subject) = match scan_mode {
         ScanMode::Auto => {
-            if let Some(face) = detect_main_face(img) {
-                (PhotoMode::Portrait, Some(face))
-            } else if let Some(animal) = detect_main_animal(img) {
-                (PhotoMode::Animal, Some(animal))
+            if let Some(face) = detect_main_face(proxy) {
+                let fg = if want_fg {
+                    detect_main_foreground_subject(proxy)
+                } else {
+                    None
+                };
+                (PhotoMode::Portrait, Some(face), Some(face), fg)
+            } else if let Some(animal) = detect_main_animal(proxy) {
+                (PhotoMode::Animal, Some(animal), None, Some(animal))
             } else {
-                (guess_landscape_or_object_gray(&gray, &full_lap), None)
+                let fg = if want_fg {
+                    detect_main_foreground_subject(proxy)
+                } else {
+                    None
+                };
+                (guess_landscape_or_object_gray(&gray, &full_lap), None, None, fg)
             }
         }
         ScanMode::Fixed(m) => {
-            let subject = match m {
-                PhotoMode::Portrait => detect_main_face(img),
-                PhotoMode::Animal => detect_main_animal(img),
-                PhotoMode::Landscape | PhotoMode::Object => None,
+            let (metrics_subject, face_box, fg) = match m {
+                PhotoMode::Portrait => {
+                    let face = detect_main_face(proxy);
+                    let fg = if want_fg {
+                        detect_main_foreground_subject(proxy)
+                    } else {
+                        None
+                    };
+                    (face, face, fg)
+                }
+                PhotoMode::Animal => {
+                    let animal = detect_main_animal(proxy);
+                    (animal, None, animal)
+                }
+                PhotoMode::Landscape | PhotoMode::Object => {
+                    let fg = if want_fg {
+                        detect_main_foreground_subject(proxy)
+                    } else {
+                        None
+                    };
+                    (None, None, fg)
+                }
             };
-            (m, subject)
+            (m, metrics_subject, face_box, fg)
         }
     };
-    let s = score_gray(&gray, Some(&full_lap), mode, subject.as_ref(), method);
-    let metrics = metrics::compute_with_gray(img, &gray, &full_lap, s, subject.as_ref());
-    (mode, s, metrics)
+
+    if method.is_ai() {
+        let full_ref = full.unwrap_or(proxy);
+        let ai = ai_blur::score_photo(
+            full_ref,
+            proxy,
+            face_box.as_ref(),
+            fg_subject.as_ref(),
+            keep_best_crop,
+        )?;
+        let metrics = metrics::compute_with_gray_normalized(
+            proxy,
+            &gray,
+            &full_lap,
+            ai.score_100,
+            metrics_subject.as_ref(),
+        );
+        return Ok(ScoredPhoto {
+            mode,
+            score: ai.score_100,
+            metrics,
+            best_crop: ai.best_crop,
+            is_flat: ai.is_flat,
+        });
+    }
+
+    let s = score_gray(&gray, Some(&full_lap), mode, metrics_subject.as_ref(), method);
+    let metrics = metrics::compute_with_gray(proxy, &gray, &full_lap, s, metrics_subject.as_ref());
+    Ok(ScoredPhoto {
+        mode,
+        score: s,
+        metrics,
+        best_crop: None,
+        is_flat: false,
+    })
 }
 
 pub struct PhotoResult {
@@ -239,9 +311,24 @@ pub struct PhotoResult {
     pub thumb_rgb: Vec<u8>,
 }
 
+struct VlmCandidate {
+    path: PathBuf,
+    arniqa_score: f64,
+    crop: RgbImage,
+    full_512: RgbImage,
+    metrics: Metrics,
+}
+
 pub enum ScanEvent {
     Found(usize),
     Photo(PhotoResult),
+    VlmProgress { done: usize, total: usize },
+    ScoreUpdated {
+        path: PathBuf,
+        score: f64,
+        metrics: Metrics,
+    },
+    Warning(String),
     Failed(PathBuf, String),
     Done,
 }
@@ -255,9 +342,27 @@ pub fn run_scan(
     roots: Vec<PathBuf>,
     scan_mode: ScanMode,
     method: SharpnessMethod,
+    vlm_config: VlmConfig,
     cancel: Arc<AtomicBool>,
     tx: Sender<ScanEvent>,
 ) {
+    let mut effective_method = method;
+    if effective_method.is_ai()
+        && let Err(msg) = ai_blur::arniqa_status()
+    {
+        let _ = tx.send(ScanEvent::Warning(format!(
+            "{msg} — falling back to Sharpest region."
+        )));
+        effective_method = SharpnessMethod::SharpestRegion;
+    }
+
+    let run_vlm = effective_method.uses_vlm() && vlm::cuda_gpu_info().is_some();
+    if effective_method.uses_vlm() && !run_vlm {
+        let _ = tx.send(ScanEvent::Warning(
+            "7B VLM mode requires an NVIDIA CUDA GPU — using ARNIQA 1:1 only.".to_string(),
+        ));
+    }
+
     // Chosen folders may overlap (one inside another); a photo is only
     // scanned once.
     let mut seen = HashSet::new();
@@ -289,6 +394,8 @@ pub fn run_scan(
         }
     }
 
+    let vlm_candidates: Mutex<Vec<VlmCandidate>> = Mutex::new(Vec::new());
+
     if !cancel.load(Ordering::Relaxed) {
         let _ = tx.send(ScanEvent::Found(files.len()));
 
@@ -296,25 +403,58 @@ pub fn run_scan(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            match decode_photo(path, SCORE_MAX_DIM) {
-                Ok(img) => {
-                    let (mode, s, metrics) = classify_and_score(&img, scan_mode, method);
+            let decoded: anyhow::Result<(Option<RgbImage>, RgbImage)> = if effective_method.is_ai() {
+                decode_photo_with_full(path, SCORE_MAX_DIM).map(|(full, proxy)| (Some(full), proxy))
+            } else {
+                decode_photo(path, SCORE_MAX_DIM).map(|proxy| (None, proxy))
+            };
+            match decoded {
+                Ok((full_opt, img)) => {
+                    let scored = match classify_and_score(
+                        &img,
+                        full_opt.as_ref(),
+                        scan_mode,
+                        effective_method,
+                        run_vlm,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(ScanEvent::Failed(path.clone(), e.to_string()));
+                            return;
+                        }
+                    };
+                    drop(full_opt);
+
+                    if run_vlm
+                        && vlm_config.should_evaluate(scored.score, scored.is_flat)
+                        && let Some(crop) = scored.best_crop
+                    {
+                        let full_512 = image::DynamicImage::ImageRgb8(img.clone())
+                            .resize(512, 512, FilterType::Triangle)
+                            .to_rgb8();
+                        if let Ok(mut list) = vlm_candidates.lock() {
+                            list.push(VlmCandidate {
+                                path: path.clone(),
+                                arniqa_score: scored.score,
+                                crop,
+                                full_512,
+                                metrics: scored.metrics,
+                            });
+                        }
+                    }
+
                     let phash = dhash(&img);
                     // `DynamicImage::resize` (the method) fits within the box,
                     // preserving aspect ratio; the free functions
                     // `imageops::resize`/`thumbnail` both stretch to it exactly.
                     let thumb = image::DynamicImage::ImageRgb8(img)
-                        .resize(
-                            THUMB_MAX_DIM,
-                            THUMB_MAX_DIM,
-                            image::imageops::FilterType::Triangle,
-                        )
+                        .resize(THUMB_MAX_DIM, THUMB_MAX_DIM, FilterType::Triangle)
                         .to_rgb8();
                     let _ = tx.send(ScanEvent::Photo(PhotoResult {
                         path: path.clone(),
-                        mode,
-                        score: s,
-                        metrics,
+                        mode: scored.mode,
+                        score: scored.score,
+                        metrics: scored.metrics,
                         phash,
                         thumb_w: thumb.width(),
                         thumb_h: thumb.height(),
@@ -326,6 +466,52 @@ pub fn run_scan(
                 }
             }
         });
+    }
+
+    if run_vlm && !cancel.load(Ordering::Relaxed) {
+        let mut candidates = vlm_candidates.into_inner().unwrap_or_default();
+        if !candidates.is_empty() {
+            candidates.sort_by(|a, b| a.path.cmp(&b.path));
+            let total = candidates.len();
+            let _ = tx.send(ScanEvent::VlmProgress { done: 0, total });
+            match VlmSession::open(&vlm_config) {
+                Ok(mut session) => {
+                    for (idx, cand) in candidates.into_iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match session.score(&cand.crop, &cand.full_512) {
+                            Ok(vlm_score) => {
+                                let blended =
+                                    vlm::blend_arniqa_and_vlm(cand.arniqa_score, vlm_score);
+                                let mut metrics = cand.metrics;
+                                metrics.sharpness = blended;
+                                let _ = tx.send(ScanEvent::ScoreUpdated {
+                                    path: cand.path,
+                                    score: blended,
+                                    metrics,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(ScanEvent::Warning(format!(
+                                    "7B VLM skipped {}: {e}",
+                                    cand.path.display()
+                                )));
+                            }
+                        }
+                        let _ = tx.send(ScanEvent::VlmProgress {
+                            done: idx + 1,
+                            total,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(ScanEvent::Warning(format!(
+                        "7B VLM skipped ({e}); keeping ARNIQA 1:1 scores."
+                    )));
+                }
+            }
+        }
     }
 
     let _ = tx.send(ScanEvent::Done);
@@ -348,15 +534,34 @@ pub enum RecomputeEvent {
 pub fn run_recompute(
     items: Vec<(PathBuf, PhotoMode)>,
     method: SharpnessMethod,
+    _vlm_config: VlmConfig,
     tx: Sender<RecomputeEvent>,
 ) {
+    let effective_method = if method.is_ai() && ai_blur::arniqa_status().is_err() {
+        SharpnessMethod::SharpestRegion
+    } else {
+        method
+    };
+
     items.par_iter().for_each_with(tx.clone(), |tx, (path, mode)| {
-        if let Ok(img) = decode_photo(path, SCORE_MAX_DIM) {
-            let (_, s, metrics) = classify_and_score(&img, ScanMode::Fixed(*mode), method);
+        let decoded = if effective_method.is_ai() {
+            decode_photo_with_full(path, SCORE_MAX_DIM).map(|(full, proxy)| (Some(full), proxy))
+        } else {
+            decode_photo(path, SCORE_MAX_DIM).map(|proxy| (None, proxy))
+        };
+        if let Ok((full_opt, img)) = decoded
+            && let Ok(scored) = classify_and_score(
+                &img,
+                full_opt.as_ref(),
+                ScanMode::Fixed(*mode),
+                effective_method,
+                false,
+            )
+        {
             let _ = tx.send(RecomputeEvent::Result(RecomputeResult {
                 path: path.clone(),
-                score: s,
-                metrics,
+                score: scored.score,
+                metrics: scored.metrics,
             }));
         }
     });
